@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>银河奶牛放置-迷宫路线和分享 · 本地交互测试</title>
+<style>
+  body { background:#111b34; color:#e6ecff; font:15px system-ui; max-width:680px; margin:3vh auto; padding:0 10px }
+  h1 {font-size:20px}
+  .LabyrinthPanel_gridContainer__test {display:flex; justify-content:center; margin:16px auto}
+  .LabyrinthPanel_roomGrid__test {display:grid; gap:2px; padding:2px; background:#080d18;grid-template-columns:repeat(6,2.875rem)}
+  .cell {width:2.875rem;height:2.875rem;position:relative;display:grid;place-items:center;background:#29395d; border-radius:4px}
+  .cell[data-kind="."] {background:#687b9f}
+  .cell[data-kind="?"] {background:#141e39}
+  input {font:inherit; width:100%;box-sizing:border-box;background:#233456;border:1px solid #829bca;color:white;padding:8px}
+  p {line-height:1.7} output {color:#87ead6} button {font:inherit;margin:2px}
+</style>
+<h1>银河奶牛放置-迷宫路线和分享 · 本地交互测试</h1>
+<p id="inventory">第 3 层　基础火把 ×78　进阶斗篷 ×2　专家探照灯 ×1</p>
+<div class="LabyrinthPanel_activeRun__test">
+  <div class="LabyrinthPanel_gridContainer__test"><div class="LabyrinthPanel_roomGrid__test"></div></div>
+</div>
+<p>
+<button id="level">切换自动跳过等级</button>
+<button id="fog">切换迷雾</button>
+<button id="openExit">切换出口</button>
+<button id="floor">切换第十层开局</button>
+<button id="hideChat">展开或折叠聊天</button>
+</p>
+<div id="middle"><div class="GamePage_chatPanel__test">
+<button type="button" class="TabsComponent_expandCollapseButton__test" hidden>展开</button>
+<div class="Chat_chatInputContainer__test"><form>
+<input type="text" class="Chat_chatInput__test" aria-label="聊天输入框" value="本地草稿">
+</form></div>
+</div></div>
+<p>输入事件 <output id="events">0</output>　回车或提交事件 <output id="sends">0</output></p>
+<p id="result"></p>
+<script>
+  const grid = document.querySelector('.LabyrinthPanel_roomGrid__test');
+  const run = {
+    currentFloor:3, isActive:true, remainingTreasureRooms:2, totalTreasureRooms:3,
+    torchItemHrid:'/items/basic_torch', torchCount:78, shroudItemHrid:'/items/advanced_shroud',
+    shroudCount:2, beaconItemHrid:'/items/expert_beacon', beaconCount:1
+  };
+  let limit = 90, fog = false, opened = false, tenth = false;
+  const panel = {props:{characterLabyrinth:run}, wouldRoomBeSkipped:room => room.recommendedLevel >= limit};
+  grid.__reactFiber$test = {stateNode:grid,return:{stateNode:panel}};
+  function render() {
+    grid.replaceChildren();
+    const rows = tenth ? ['.s??????','c???????',...Array(5).fill('????????'),'???????E'] :
+      ['..sccc','..sccs','sccscs','cctscc','ccsccs','csccsE'];
+    grid.style.gridTemplateColumns='repeat('+rows.length+',2.875rem)';
+    run.currentFloor = tenth ? 10 : 3;
+    run.remainingTreasureRooms = tenth ? 6 : 2;
+    run.totalTreasureRooms = tenth ? 6 : 3;
+    document.querySelector('#inventory').textContent='第 '+run.currentFloor+' 层　基础火把 ×78　'+(tenth?'专家':'进阶')+'斗篷 ×2　专家探照灯 ×1';
+    run.roomData = rows.map((row,y) =>
+      Array.from(row, (kind,x) => {
+        if (fog && x === 3) kind = '?';
+        const node = document.createElement('div');
+        node.className = 'cell';
+        Object.assign(node.dataset, {roomX:x,roomY:y,kind});
+        node.textContent = x+y===0 ? '入口' : ({s:'生活',c:'战斗',t:'宝箱',E:opened?'下层':'出口'})[kind] || '';
+        if (tenth && x+y===1) {
+          node.textContent=x?'Lv.218':'Lv.220';
+          node.style.fontSize='12px';
+          if (!x) node.style.color='#ff5050';
+        }
+        grid.append(node);
+        if (kind==='?') return {};
+        return {roomType:'/labyrinth_room_types/'+({s:'skilling',c:'combat',t:'treasure',E:'descend','.':'start'})[kind],
+          recommendedLevel:tenth?(x?218:220):(kind==='c'?95:70),isCleared:kind==='.' || kind==='E' && opened};
+      }));
+  }
+  render();
+  document.querySelector('#level').onclick=()=>{limit=tenth?(limit===219?221:219):(limit===90?100:90)};
+  document.querySelector('#floor').onclick=()=>{
+    tenth=!tenth; opened=fog=false; limit=tenth?219:90; run.shroudItemHrid=tenth?'/items/expert_shroud':'/items/advanced_shroud'; render();
+  };
+  document.querySelector('#fog').onclick=()=>{fog=!fog;render()};
+  document.querySelector('#openExit').onclick=()=>{opened=!opened;render()};
+  const chat = document.querySelector('input');
+  const expand = document.querySelector('.TabsComponent_expandCollapseButton__test');
+  document.querySelector('#hideChat').onclick=expand.onclick=()=>{
+    chat.hidden=!chat.hidden; expand.hidden=!chat.hidden;
+    document.querySelector('#middle').classList.toggle('GamePage_chatCollapsed__test',chat.hidden);
+  };
+  let inputs=0, sent=0;
+  chat.oninput=()=>{document.querySelector('#events').value=++inputs};
+  chat.onkeydown=e=>{if(e.key==='Enter') document.querySelector('#sends').value=++sent};
+  chat.form.onsubmit=e=>{e.preventDefault();document.querySelector('#sends').value=++sent};
+  setInterval(()=>{
+    document.querySelector('#result').textContent='标记 '+grid.querySelectorAll('[data-tlh-route]').length+
+      ' 格，斗篷 '+grid.querySelectorAll('[data-tlh-route="skip"]').length+
+      ' 格，步骤编号 '+grid.querySelectorAll('[data-tlh-step]').length+' 个。';
+  },300);
+</script>
+<script src="../mwi-labyrinth-helper.user.js"></script>
+</html>
