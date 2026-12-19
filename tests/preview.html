@@ -25,6 +25,7 @@
 <button id="openExit">切换出口</button>
 <button id="floor">切换第十层开局</button>
 <button id="hideChat">展开或折叠聊天</button>
+<label><input type="checkbox" style="width:auto" id="noLoot">模拟掉落记录缺失</label>
 </p>
 <div id="middle"><div class="GamePage_chatPanel__test">
 <button type="button" class="TabsComponent_expandCollapseButton__test" hidden>展开</button>
@@ -37,13 +38,25 @@
 <script>
   const grid = document.querySelector('.LabyrinthPanel_roomGrid__test');
   const run = {
+    startedAt:'2026-12-19T14:18:32+08:00',
     currentFloor:3, isActive:true, remainingTreasureRooms:2, totalTreasureRooms:3,
     torchItemHrid:'/items/basic_torch', torchCount:78, shroudItemHrid:'/items/advanced_shroud',
     shroudCount:2, beaconItemHrid:'/items/expert_beacon', beaconCount:1
   };
   let limit = 90, fog = false, opened = false, tenth = false;
   const panel = {props:{characterLabyrinth:run}, wouldRoomBeSkipped:room => room.recommendedLevel >= limit};
-  grid.__reactFiber$test = {stateNode:grid,return:{stateNode:panel}};
+  const main = {props:{
+    lootLog:[],
+    getLootLogHandler() {
+      setTimeout(() => {
+        main.props.lootLog = document.querySelector('#noLoot').checked ? [] : [{
+          actionHrid:'/actions/labyrinth/explore', startTime:run.startedAt,
+          endTime:'2026-12-19T15:20:09+08:00', totalActiveMillis:3697000,
+        }];
+      }, 100);
+    },
+  }};
+  grid.__reactFiber$test = {stateNode:grid,return:{stateNode:panel,return:{stateNode:main}}};
   function render() {
     grid.replaceChildren();
     const rows = tenth ? ['.s??????','c???????',...Array(5).fill('????????'),'???????E'] :

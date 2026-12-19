@@ -2,7 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { snapshot, shareText, successPercent, plan, withDraft, visibleRun } = require('../mwi-labyrinth-helper.user.js');
+const { snapshot, shareText, successPercent, plan, withDraft, visibleRun,
+  runStart, runDuration, formatDuration, readDuration, getPanel } = require('../mwi-labyrinth-helper.user.js');
 
 function fixture(rows, opts = {}, skip = r => r.recommendedLevel >= 80) {
   const types = { '.':'start', t:'treasure', e:'descend', x:'combat', s:'skilling', c:'combat', b:'combat' };
@@ -144,4 +145,126 @@ test('未进入迷宫或楼层切换中不读旧图', () => {
   assert.equal(snapshot(null,4),null);
   assert.equal(fixture(['.sss','ssss','ssss','ssse'],{currentFloor:2}), null);
   assert.equal(fixture(['.sss','ssss','ssss','ssse'],{isActive:false}), null);
+});
+
+const startTime = '2026-12-19T14:18:32+08:00';
+const start = Date.parse(startTime);
+const explore = {
+  actionHrid: '/actions/labyrinth/explore', startTime,
+  endTime: '2026-12-19T15:20:09+08:00', totalActiveMillis: 3697000,
+};
+
+test('分享带掉落页同格式用时，忽略平均每次用时，保留零秒', () => {
+  const board = fixture(['.sss','ssss','ssss','ssse']);
+  const duration = runDuration(runStart({startedAt:startTime}), [{...explore, actionCount:115}]);
+  assert.equal(duration, 3697000);
+  assert.equal(shareText(board, duration), shareText(board) + '，本次用时 1h 1m 37s');
+  assert.equal(formatDuration(0), '0s');
+  assert.equal(formatDuration(60000), '1m');
+  assert.equal(formatDuration(86400999), '1d');
+  assert.equal(formatDuration(90123999), '1d 1h 2m 3s');
+  assert.ok(Buffer.byteLength(shareText(board, duration)) < 400);
+});
+
+test('优先使用累计活动毫秒，否则按记录起止时间计算，排除暂停间隔和上一局', () => {
+  const segments = [
+    {...explore, startTime:'2026-12-18T14:18:32+08:00'},
+    {...explore, totalActiveMillis:120000},
+    {...explore, totalActiveMillis:119000},
+    {...explore, actionHrid:'/actions/combat/example'},
+    {...explore, startTime:'2026-12-19T15:25:00+08:00', endTime:'2026-12-19T15:25:32+08:00', totalActiveMillis:0},
+  ];
+  assert.equal(runDuration(start, segments), 152000);
+  assert.equal(runDuration(start, [{...explore, totalActiveMillis:undefined}]), 3697000);
+  assert.equal(runDuration(start, [{...explore, totalActiveMillis:7000, endTime:null}]), 7000);
+});
+
+test('无法确认本次迷宫或记录无效时仍允许分享，且不附加臆测用时', () => {
+  const board = fixture(['.sss','ssss','ssss','ssse']);
+  for (const absent of [null, '0001-01-01T00:00:00Z', 'bad', undefined]) {
+    assert.equal(runDuration(runStart({startedAt:absent}), [explore]), null);
+  }
+  assert.equal(runDuration(start + 86400000, [explore]), null);
+  assert.equal(runDuration(start, [null, {}, {...explore, totalActiveMillis:0, endTime:'bad'}]), null);
+  assert.equal(shareText(board, runDuration(start, [])), shareText(board));
+});
+
+test('重复分享仅更新用时，保留聊天前缀', () => {
+  const board = fixture(['.sss','ssss','ssss','ssse']);
+  const original = '/w 玩家 ' + shareText(board, 3697000);
+  assert.equal(withDraft(original, shareText(board, 3700000)), '/w 玩家 ' + shareText(board, 3700000));
+  assert.equal(withDraft('/w 玩家 ' + shareText(board), shareText(board, 0)), '/w 玩家 ' + shareText(board, 0));
+});
+
+test('点击时从地图上层组件刷新掉落记录，等异步响应，连续点击不重复请求', async () => {
+  let requests = 0;
+  const run = {startedAt:startTime};
+  const panel = {props:{characterLabyrinth:run},wouldRoomBeSkipped:()=>false};
+  const main = {props:{
+    lootLog:[{...explore,totalActiveMillis:1000}],
+    getLootLogHandler() {
+      requests++;
+      setTimeout(() => {main.props = {...main.props, lootLog:[explore]};}, 5);
+    },
+  }};
+  const grid = {__reactFiber$test:{stateNode:panel,return:{stateNode:main}}};
+  assert.equal(getPanel(grid).source, undefined);
+  const ctx = getPanel(grid, true);
+  assert.equal(ctx.run, run);
+  assert.equal(await readDuration(start, ctx.source), 3697000);
+  assert.equal(await readDuration(start, getPanel(grid,true).source), 3697000);
+  assert.equal(requests,1);
+});
+
+test('脚本隔离环境只有地图 HTML 时，从游戏页面重新定位地图并读取本次用时', async t => {
+  const run = {startedAt:'2026-12-19T06:18:28.305Z'};
+  const game = {state:{characterLabyrinth:run,lootLog:[]},handleGetLootLog() {
+    this.state.lootLog = [{
+      actionHrid:'/actions/labyrinth/explore', startTime:'2026-12-19T06:18:32.039383148Z',
+      totalActiveMillis:5434184, actionCount:157,
+    }];
+  }};
+  const grid = {ownerDocument:{querySelector:()=>null,getElementById:()=>null}};
+  assert.equal(getPanel(grid,true).source, undefined);
+  t.after(() => { delete globalThis.unsafeWindow; });
+  globalThis.unsafeWindow = {document:{querySelector(selector) {
+    assert.match(selector, /LabyrinthPanel_roomGrid/);
+    return {__reactFiber$test:{stateNode:game}};
+  }}};
+  const {run:active, source} = getPanel(grid,true);
+  assert.equal(active, run);
+  const duration = await readDuration(runStart(active),source);
+  assert.equal(duration,5434184);
+  assert.equal(formatDuration(duration),'1h 30m 34s');
+});
+
+test('地图自身没有组件标记时，识别父元素的非枚举标记和游戏根组件', async () => {
+  const run = {startedAt:startTime};
+  const game = {state:{characterLabyrinth:run, lootLog:[]},handleGetLootLog() {
+    this.state.lootLog = [explore];
+  }};
+  const fiber = {stateNode:game};
+  const parentElement = Object.defineProperty({}, '__reactFiber$test', {value:fiber});
+  const current = {child:{sibling:fiber}};
+  for (const grid of [
+    {parentElement},
+    {ownerDocument:{getElementById:()=>({_reactRootContainer:{current}})}},
+    {ownerDocument:{getElementById:()=>({_reactRootContainer:{_internalRoot:{current}}})}},
+  ]) {
+    const {run:active, source} = getPanel(grid, true);
+    assert.equal(active, run);
+    assert.equal(await readDuration(start, source),3697000);
+  }
+  assert.equal(getPanel({}, true).source, undefined);
+});
+
+test('刷新失败或超时不误用旧缓存，稍后收到本次记录时仍可读取', async () => {
+  const game = {state:{lootLog:[explore]},handleGetLootLog() {}};
+  const {source} = getPanel({__reactFiber$test:{stateNode:game}}, true);
+  assert.equal(await readDuration(start, source, 0), null);
+  assert.equal(await readDuration(start, source), null);
+  game.state.lootLog = [{...explore,totalActiveMillis:3798000}];
+  assert.equal(await readDuration(start, source),3798000);
+  assert.equal(await readDuration(start, {owner:{},read:()=>[explore], refresh(){throw Error('断线');}}),null);
+  assert.equal(await readDuration(start, undefined), null);
 });

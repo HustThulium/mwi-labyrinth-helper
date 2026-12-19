@@ -2,10 +2,10 @@
 // @name         银河奶牛放置-迷宫路线和分享
 // @namespace    Thulium/mwi-labyrinth-helper
 // @author       Thulium
-// @version      0.1.0
+// @version      1.0.1
 // @license      MIT
 // @icon         data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Crect%20width%3D%2264%22%20height%3D%2264%22%20rx%3D%2216%22%20fill%3D%22%23424d8e%22%2F%3E%3Cg%20fill%3D%22none%22%20stroke%3D%22white%22%20stroke-width%3D%224%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Ccircle%20cx%3D%2215%22%20cy%3D%2216%22%20r%3D%224%22%2F%3E%3Cpath%20d%3D%22M19%2016h12v16H15v16h29V14l10%205-10%205%22%2F%3E%3C%2Fg%3E%3C%2Fsvg%3E
-// @description  根据迷宫自动化设置标出最省斗篷的出口路线，支持查看并列路线，一键将本层进度和剩余道具填入聊天框。
+// @description  根据迷宫自动化设置标出最省斗篷的出口路线，支持查看并列路线，一键将本层进度、剩余道具和本次用时填入聊天框。
 // @homepageURL  https://github.com/HustThulium/mwi-labyrinth-helper
 // @supportURL   https://github.com/HustThulium/mwi-labyrinth-helper/issues
 // @updateURL    https://github.com/HustThulium/mwi-labyrinth-helper/releases/latest/download/mwi-labyrinth-helper.user.js
@@ -16,7 +16,7 @@
 // @match        https://www.milkywayidlecn.com/*
 // @match        https://milkywayidlecn.com/*
 // @match        https://test.milkywayidlecn.com/*
-// @grant        none
+// @grant        unsafeWindow
 // @noframes
 // @run-at       document-idle
 // ==/UserScript==
@@ -67,12 +67,48 @@
     };
   }
 
-  function shareText(board) {
+  function runStart(run) {
+    const start = run?.startedAt ?? run?.startTime;
+    const ms = typeof start === 'number' ? start : Date.parse(start);
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
+  }
+
+  // Match the game's loot panel. A run can have separate exploration
+  // records if another action was started between floors.
+  function runDuration(start, logs) {
+    if (!start || !Array.isArray(logs)) return null;
+    const segments = new Map();
+    for (const log of logs) {
+      if (log?.actionHrid !== '/actions/labyrinth/explore') continue;
+      const from = Date.parse(log.startTime);
+      if (!Number.isFinite(from) || from < start) continue;
+      const active = Number(log.totalActiveMillis);
+      const ms = active > 0 ? active : Date.parse(log.endTime) - from;
+      if (!Number.isFinite(ms) || ms < 0) continue;
+      // Local loot-history extensions may retain several snapshots of one row.
+      segments.set(from, Math.max(ms, segments.get(from) ?? 0));
+    }
+    if (!segments.size) return null;
+    return [...segments.values()].reduce((sum, ms) => sum + ms, 0);
+  }
+
+  function formatDuration(ms) {
+    let seconds = Math.floor(ms / 1000);
+    const parts = [];
+    for (const [unit, length] of [['y',31536000], ['d',86400], ['h',3600], ['m',60], ['s',1]]) {
+      if (seconds >= length) parts.push(Math.floor(seconds / length) + unit);
+      seconds %= length;
+    }
+    return parts.join(' ') || '0s';
+  }
+
+  function shareText(board, duration = null) {
     const explored = board.cells.filter(c => c.cleared).length;
     return [
       `【迷宫】第${board.floor}层`, `剩余宝箱${board.chests}个`,
       `已探索${explored}/${board.cells.length}格`, board.open ? '出口已开' : '出口未开',
       ...board.supplies,
+      ...(duration == null ? [] : ['本次用时 ' + formatDuration(duration)]),
     ].join('，');
   }
 
@@ -171,8 +207,16 @@
   }
 
   function withDraft(draft, message) {
-    const value = draft.trimEnd().endsWith(message) ? draft :
-      draft + (draft && !/\s$/.test(draft) ? ' ' : '') + message;
+    // Refresh the time in an otherwise identical share without duplicating it.
+    const suffix = /，本次用时 (?:\d+[ydhms] )*\d+[ydhms]$/;
+    const base = message.replace(suffix, '');
+    const previous = draft.trimEnd().replace(suffix, '');
+    let value = draft;
+    if (base.startsWith('【迷宫】') && previous.endsWith(base)) {
+      value = previous.slice(0, -base.length) + message;
+    } else if (!draft.trimEnd().endsWith(message)) {
+      value += (draft && !/\s$/.test(draft) ? ' ' : '') + message;
+    }
     return new TextEncoder().encode(value).length <= 400 ? value : null;
   }
 
@@ -212,29 +256,86 @@
     return run;
   }
 
-  // The Node test suite imports the same code that runs in the userscript.
-  if (typeof document === 'undefined') {
-    module.exports = { snapshot, shareText, successPercent, solve, plan, withDraft, visibleRun };
-    return;
+  // Use the loot panel's own read-only refresh, only on a share click.
+  // The game replaces lootLog asynchronously when the server replies.
+  const lastRequest = new WeakMap();
+  async function readDuration(start, source, timeout = 2000) {
+    if (!start || !source) return null;
+    try {
+      const before = source.read();
+      const now = Date.now();
+      const last = lastRequest.get(source.owner);
+      if (last && last.start === start && now - last.time < 5000) {
+        return before === last.before ? null : runDuration(start, before);
+      }
+      lastRequest.set(source.owner, { time: now, start, before });
+      source.refresh();
+      let logs = source.read();
+      while (logs === before && Date.now() - now < timeout) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        logs = source.read();
+      }
+      return logs === before ? null : runDuration(start, logs);
+    } catch {
+      // Don't silently publish an old time if the server didn't respond.
+      return null;
+    }
   }
 
   const gridSelector = '[class*="LabyrinthPanel_roomGrid"]';
+
+  // The Node test suite imports the same code that runs in the userscript.
+  if (typeof document === 'undefined') {
+    module.exports = { snapshot, shareText, successPercent, solve, plan, withDraft, visibleRun,
+      runStart, runDuration, formatDuration, readDuration, getPanel };
+    return;
+  }
+
   const chatSelector = 'input[class*="Chat_chatInput__"], [class*="Chat_chatInputContainer"] form input[type="text"]';
   const barId = 'thulium-lab-helper';
 
+  function findFiber(grid) {
+    // React attaches its component pointers in the game's JS context.
+    // A userscript wrapper can show the same HTML without those pointers.
+    const doc = typeof unsafeWindow !== 'undefined' ? unsafeWindow.document : grid.ownerDocument;
+    const map = doc?.querySelector?.(gridSelector) ?? grid;
+    for (let node = map; node; node = node.parentElement) {
+      const key = Object.getOwnPropertyNames(node).find(k => k.startsWith('__reactFiber') || k.startsWith('__reactInternalInstance'));
+      if (key && node[key]) return node[key];
+    }
+    const root = doc?.getElementById('root')?._reactRootContainer;
+    const queue = [root?.current ?? root?._internalRoot?.current];
+    for (let i = 0; i < queue.length && i < 1000; i++) {
+      const fiber = queue[i];
+      if (fiber?.stateNode?.state?.characterLabyrinth) return fiber;
+      if (fiber?.child) queue.push(fiber.child);
+      if (fiber?.sibling) queue.push(fiber.sibling);
+    }
+    return null;
+  }
+
   // Read current instance props, since the DOM's saved fiber may be the
-  // alternate from an earlier React render. No socket or action handlers.
-  function getPanel(grid) {
-    const key = Object.keys(grid).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
-    let run;
-    for (let fiber = grid[key]; fiber; fiber = fiber.return) {
+  // alternate from an earlier React render.
+  function getPanel(grid, includeLoot = false) {
+    let run, panel, source;
+    for (let fiber = findFiber(grid); fiber; fiber = fiber.return) {
       const instance = fiber.stateNode;
       run ??= instance?.props?.characterLabyrinth ?? instance?.state?.characterLabyrinth;
       if (instance?.props?.characterLabyrinth && typeof instance.wouldRoomBeSkipped === 'function') {
-        return { run: instance.props.characterLabyrinth, panel: instance };
+        panel = instance;
+        run = instance.props.characterLabyrinth;
+        if (!includeLoot) break;
+      }
+      if (includeLoot && typeof instance?.props?.getLootLogHandler === 'function') {
+        source = { owner: instance, read: () => instance.props.lootLog, refresh: () => instance.props.getLootLogHandler() };
+        break;
+      }
+      if (includeLoot && typeof instance?.handleGetLootLog === 'function') {
+        source = { owner: instance, read: () => instance.state.lootLog, refresh: () => instance.handleGetLootLog() };
+        break;
       }
     }
-    return { run };
+    return { run, panel, source };
   }
 
   function readGrid(grid) {
@@ -250,7 +351,7 @@
     if (cells.size !== nodes.length) return null;
     const { run, panel } = getPanel(grid);
     const ordered = nodes.map((_, i) => cells.get(i));
-    if (!run?.roomData) {
+    if (!Array.isArray(run?.roomData) || !run.roomData.length) {
       const board = snapshot(visibleRun(grid, ordered, size), size, room => room.skip);
       return board ? { board, nodes: ordered } : null;
     }
@@ -332,12 +433,26 @@
       <textarea readonly rows="2" hidden aria-label="迷宫分享文字"></textarea>`;
     const find = selector => bar.querySelector(selector);
     const note = find('[data-note]'), fallback = find('textarea');
-    find('[data-share]').onclick = async () => {
-      const data = readGrid(view.grid);
-      const message = data && shareText(data.board);
+    const share = find('[data-share]');
+    share.onclick = async () => {
+      const { grid } = view;
+      const { run, source } = getPanel(grid, true);
+      const start = runStart(run);
+      share.disabled = true;
+      share.textContent = '读取用时…';
+      let duration = null;
+      try {
+        duration = await readDuration(start, source);
+      } finally {
+        share.disabled = false;
+        share.textContent = '分享进度';
+      }
+      if (!bar.isConnected || view?.grid !== grid || !grid.isConnected) return;
+      const data = runStart(getPanel(grid).run) === start && readGrid(grid);
+      const message = data && shareText(data.board, duration);
       const error = message ? await fillChat(message) : '迷宫数据正在更新，请稍后重试';
       if (!bar.isConnected) return;
-      note.textContent = error || '已填入聊天框，请确认频道后手动发送';
+      note.textContent = error || (duration == null ? '未读到本次用时，' : '') + '已填入聊天框，请确认频道后手动发送';
       note.hidden = false;
       fallback.hidden = !error || !message;
       fallback.value = fallback.hidden ? '' : message;
